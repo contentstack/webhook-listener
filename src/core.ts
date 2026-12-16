@@ -12,10 +12,27 @@ import { debug as Debug } from 'debug';
 import { createServer } from 'http';
 import { logger as log } from './logger';
 import { MESSAGES } from './messages';
+import { checkSignature, collectSecrets, mask, maskText, safeEqual } from './security';
 
 
 let _config: any = {};
 let _notify: any;
+// secrets are collected when needed, so a value changed by setConfig is covered
+const safeText = (e: any) => {
+  let text: string;
+  if (e && typeof e === 'object') {
+    if (typeof e.stack === 'string') {
+      text = e.stack;
+    } else if (typeof e.message === 'string') {
+      text = e.message;
+    } else {
+      try { text = JSON.stringify(e); } catch (x) { text = String(e); }
+    }
+  } else {
+    text = String(e);
+  }
+  return maskText(text, collectSecrets(_config));
+};
 const debug = Debug('webhook:listener');
 
 let jsonParser = bodyParser.json({ limit: '1mb' });
@@ -50,7 +67,9 @@ const requestHandler = (request, response) => {
   });
   
   log.info(MESSAGES.REQUEST_RECEIVED);
-  debug('_config', _config);
+  if (debug.enabled) {
+    debug('_config', mask(_config, collectSecrets(_config)));
+  }
   // Explicitly remove or override the X-Powered-By header
   response.setHeader('X-Powered-By', ''); 
   return Promise.resolve().then(() => {
@@ -76,17 +95,13 @@ const requestHandler = (request, response) => {
     }
   }).then(() => {
     // verify authorization
-      debug(MESSAGES.VALIDATING_BASIC_AUTH, _config.listener);
       if (_config && _config.listener && _config.listener.basic_auth) {
         debug(MESSAGES.VALIDATING_BASIC_AUTH);
         const creds = BasicAuth(request);
-        if (!creds || (creds.name !== _config.listener.basic_auth.user || creds.pass !== _config.listener.basic_auth.pass)) {
+        const userOk = !!creds && safeEqual(creds.name, _config.listener.basic_auth.user);
+        const passOk = !!creds && safeEqual(creds.pass, _config.listener.basic_auth.pass);
+        if (!userOk || !passOk) {
         debug(MESSAGES.BASIC_AUTH_FAILED);
-        debug(
-          'expected %O but received %O',
-          _config.listener.basic_auth,
-          creds,
-        );
         return Promise.reject({
           body: 'Invalid Basic auth.',
           statusCode: 401,
@@ -100,7 +115,7 @@ const requestHandler = (request, response) => {
     if (_config && _config.listener) {
       for (const headerKey in _config.listener.headers) {
         debug(MESSAGES.VALIDATING_HEADERS);
-        if (request.headers[headerKey] !== _config.listener.headers[headerKey]) {
+        if (!safeEqual(request.headers[headerKey], _config.listener.headers[headerKey])) {
           debug(MESSAGES.HEADER_NOT_FOUND(headerKey));
           return Promise.reject({
               body: 'Header key mismatch.',
@@ -113,8 +128,14 @@ const requestHandler = (request, response) => {
   }).then(async () => {
     debug(MESSAGES.PARSING_JSON);
     try {
-      if (_config.reqBodyLimit) {
-        jsonParser = bodyParser.json({ limit: _config.reqBodyLimit });
+      const sigCfg = _config.listener && _config.listener.signature;
+      // a signature block with an empty secret fails closed instead of turning the check off
+      const sigOn = !!sigCfg;
+      if (_config.reqBodyLimit || sigOn) {
+        jsonParser = bodyParser.json({
+          limit: _config.reqBodyLimit || '1mb',
+          verify: (req: any, _res: any, buf: Buffer) => { if (sigOn) { req.rawBody = buf; } },
+        });
       }
       await new Promise((resolve, reject) => {
         jsonParser(request, response, (err) => {
@@ -125,6 +146,17 @@ const requestHandler = (request, response) => {
           }
         });
       });
+      if (sigOn) {
+        const sigError = checkSignature(sigCfg, request.headers, request.rawBody);
+        if (sigError) {
+          debug('Signature check failed: %s', sigError);
+          return Promise.reject({
+            body: 'Invalid signature.',
+            statusCode: 401,
+            statusMessage: 'Unauthorized',
+          });
+        }
+      }
       const body = request.body;
       const type = body.module;
       const event = body.event;
@@ -167,18 +199,43 @@ const requestHandler = (request, response) => {
           break;
       }
       data.event = event;
-      // Enhanced error handling for notify function
-      _notify(data).then((data) => {
-        debug(MESSAGES.DATA_RECEIVED_NOTIFY, data);
-      }).catch((error) => {
-        log.error(MESSAGES.ERROR_OCCURRED_NOTIFY, error);
-        debug('Notify function error details:', error);
-        // Don't fail the request if notify fails - webhook should still return success
-      });
+      if (_config.listener.respondWithErrorStatus !== true) {
+        // Default, as before: do not wait, answer 200, log a failure.
+        _notify(data).then((result) => {
+          debug(MESSAGES.DATA_RECEIVED_NOTIFY, result);
+        }).catch((error) => {
+          log.error(MESSAGES.ERROR_OCCURRED_NOTIFY, safeText(error));
+          debug('Notify function error details:', safeText(error));
+        });
+      } else {
+        // Option on: wait a short time for the engine and answer a failure with 500.
+        // A long running sync is not waited for. A locked engine (null) is never a 503:
+        // the engine runs again after an unlock, and repeated 5xx disable the webhook.
+        const waitMs = typeof _config.listener.notifyWaitMs === 'number' ? _config.listener.notifyWaitMs : 2000;
+        try {
+          const pending = Promise.resolve(_notify(data));
+          const first: any = await Promise.race([
+            pending.then((v) => ({ value: v })),
+            new Promise((resolve) => setTimeout(() => resolve({ pending: true }), waitMs).unref()),
+          ]);
+          if (first.pending) {
+            pending.catch((error) => log.error(MESSAGES.ERROR_OCCURRED_NOTIFY, safeText(error)));
+          } else if (first.value === null) {
+            log.warn('Engine is locked, the notification was not processed now.');
+          }
+        } catch (error) {
+          log.error(MESSAGES.ERROR_OCCURRED_NOTIFY, safeText(error));
+          return Promise.reject({
+            body: 'Notification failed.',
+            statusCode: 500,
+            statusMessage: 'Internal Error',
+          });
+        }
+      }
       return Promise.resolve({ statusCode: 200, statusMessage: 'OK', body: data });
     } catch (err) {
       // Log the full error internally for debugging
-      log.error('Error processing request:', err);
+      log.error('Error processing request:', safeText(err));
       
       // Return only safe, generic error message to client
       return Promise.reject({

@@ -12,6 +12,7 @@ import { createListener } from './core';
 import { defaultConfig } from './defaults';
 import { logger as log, setLogger } from './logger';
 import { MESSAGES } from './messages';
+import { collectSecrets, mask, maskText } from './security';
 import { EventEmitter } from 'events';
 
 const debug = Debug('webhook:listener');
@@ -51,9 +52,10 @@ export function start(userConfig: any, customLogger?: any) {
       if (customLogger) {
         setLogger(customLogger);
       }
-      debug(MESSAGES.START_CALLED, userConfig);
-      appConfig = merge(appConfig, userConfig);
-      validateConfig(appConfig);
+      debug(MESSAGES.START_CALLED, mask(userConfig, collectSecrets(userConfig)));
+      const candidate = merge({}, appConfig, userConfig);
+      validateConfig(candidate);
+      appConfig = candidate;
 
       if (!notify) {
         log.error(
@@ -108,7 +110,7 @@ function startServer(): Promise<any> {
  */
 function createNewServer(resolve: Function, reject: Function) {
   try {
-    debug(MESSAGES.STARTING_WITH_CONFIG(JSON.stringify(appConfig)));
+    debug(MESSAGES.STARTING_WITH_CONFIG(JSON.stringify(mask(appConfig, collectSecrets(appConfig)))));
     const port = process.env.PORT || appConfig.listener.port;
     
     const serverInstance = createListener(appConfig, notify);
@@ -144,7 +146,7 @@ function createNewServer(resolve: Function, reject: Function) {
     
     // Handle listen errors specifically
     serverInstance.on('error', (error: any) => {
-      log.error(MESSAGES.SERVER_ERROR(error.message, error.code));
+      log.error(MESSAGES.SERVER_ERROR(maskText(error.message, collectSecrets(appConfig)), error.code));
       debug('Server error details:', error);
       
       // For all errors (including EADDRINUSE), reject and let reconnection logic handle it
@@ -154,7 +156,12 @@ function createNewServer(resolve: Function, reject: Function) {
       reject(error);
     });
     
-    serverInstance.listen(port);
+    const host = appConfig.listener && appConfig.listener.host;
+    if (host) {
+      serverInstance.listen(port, host);
+    } else {
+      serverInstance.listen(port);
+    }
   } catch (error) {
     reject(error);
   }
@@ -270,6 +277,7 @@ export function getEventEmitter(): EventEmitter {
  * @param _config Listener lib config
  */
 export const setConfig = (_config) => {
+  validateConfig(merge({}, appConfig, _config))
   appConfig = merge(appConfig, _config)
 }
 
@@ -286,6 +294,24 @@ export function getConfig() {
  */
 function validateConfig(customConfig) {
   if (customConfig && customConfig.listener) {
+    // A secret that is configured but empty must never authenticate: refuse to start.
+    const plain = (v: any) => typeof v === 'string' || (typeof v === 'number' && !isNaN(v));
+    const auth = customConfig.listener.basic_auth;
+    if (auth && (!auth.user || !auth.pass || !plain(auth.user) || !plain(auth.pass))) {
+      throw new TypeError(MESSAGES.EMPTY_SECRET('listener.basic_auth.user and listener.basic_auth.pass (strings or numbers)'));
+    }
+    const hdrs = customConfig.listener.headers;
+    if (hdrs) {
+      Object.keys(hdrs).forEach((k) => {
+        if (hdrs[k] === undefined || hdrs[k] === null || hdrs[k] === '' || !plain(hdrs[k])) {
+          throw new TypeError(MESSAGES.EMPTY_SECRET(`listener.headers.${k}`));
+        }
+      });
+    }
+    const sig = customConfig.listener.signature;
+    if (sig && (!sig.secret || typeof sig.secret !== 'string')) {
+      throw new TypeError(MESSAGES.EMPTY_SECRET('listener.signature.secret'));
+    }
     if (customConfig.listener.endpoint) {
       if (typeof customConfig.listener.endpoint === 'string') {
         const reg = /^\//;
