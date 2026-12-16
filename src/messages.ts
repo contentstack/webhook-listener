@@ -23,6 +23,7 @@ export const MESSAGES = {
   
   // Error messages for index.ts
   INVALID_LISTENER_ENDPOINT: 'Please provide a valid listener endpoint.',
+  EMPTY_SECRET: (name: string) => `${name} is configured but empty or not a string or number. Set a value or remove it. An empty secret would never authenticate.`,
   INVALID_LISTENER_PORT: 'Please provide a valid listener port.',
   
   // Log messages for core.ts
